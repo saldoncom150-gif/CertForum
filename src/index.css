@@ -1,0 +1,73 @@
+/* ============================================================
+   CertForum - estilos GLOBAIS (index.css)
+   Aqui ficam: variáveis, reset, tipografia base, container e botões.
+   Os estilos de cada secção e o responsivo estão em App.css.
+   ============================================================ */
+
+/* ===== Variáveis (cores e medidas reutilizadas em todo o ficheiro) ===== */
+:root {
+  --bg: #ffffff;
+  --bg-alt: #f3f6fb;
+  --text: #0f172a;
+  --muted: #55657d;
+  --primary: #0e7490;
+  --primary-dark: #155e75;
+  --accent: #22d3ee;
+  --dark: #0b1b2e;
+  --dark-2: #134e63;
+  --border: #e3e9f1;
+  --radius: 18px;
+  --radius-sm: 12px;
+  --header-h: 74px; /* 1,4 cm do logótipo + margem */
+  --sombra-sm: 0 1px 2px rgba(11, 27, 46, .06), 0 4px 14px rgba(11, 27, 46, .05);
+  --sombra-md: 0 10px 30px rgba(11, 27, 46, .10);
+  --sombra-lg: 0 24px 60px rgba(11, 27, 46, .18);
+  --ease: cubic-bezier(.2, .8, .2, 1);
+}
+
+/* ===== Base ===== */
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: var(--header-h); -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  font-family: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+img { max-width: 100%; display: block; }
+a { color: var(--primary); }
+h1, h2, h3 { line-height: 1.15; margin: 0 0 .5rem; letter-spacing: -.02em; }
+h2 { font-size: clamp(1.75rem, 4.2vw, 2.5rem); font-weight: 800; }
+h3 { font-weight: 700; }
+p { margin: 0 0 1rem; }
+::selection { background: #a5f3fc; color: var(--dark); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+
+/* Centra o conteúdo e limita a largura em ecrãs grandes */
+.container { width: min(1140px, 100% - 2.5rem); margin-inline: auto; }
+
+/* ===== Botões ===== */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: .5rem;
+  padding: .8rem 1.6rem;
+  border-radius: 999px;
+  font: inherit; font-weight: 600; line-height: 1.2;
+  text-decoration: none;
+  border: 2px solid transparent;
+  cursor: pointer;
+  transition: transform .2s var(--ease), box-shadow .2s var(--ease), background .2s, color .2s, border-color .2s;
+}
+.btn:hover { transform: translateY(-2px); }
+.btn:active { transform: translateY(0); }
+.btn-primary { background: var(--primary); color: #fff; box-shadow: 0 8px 20px rgba(14, 116, 144, .32); }
+.btn-primary:hover { background: var(--primary-dark); box-shadow: 0 12px 26px rgba(14, 116, 144, .4); }
+.btn-ghost { border-color: rgba(255, 255, 255, .85); color: #fff; }
+.btn-ghost:hover { background: rgba(255, 255, 255, .14); }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
+}
