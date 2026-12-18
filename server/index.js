@@ -7,6 +7,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import express from 'express'
 import multer from 'multer'
+import { put, del } from '@vercel/blob'
+import { handleUpload } from '@vercel/blob/client'
 import { pool } from './db.js'
 import { prepararBD } from './preparar.js'
 
@@ -17,11 +19,33 @@ const PASTA_UPLOADS = path.resolve(AQUI, process.env.UPLOAD_DIR || 'uploads')
 const LIMITE_MB = Number(process.env.MAX_UPLOAD_MB) || 200
 const DIST = path.resolve(AQUI, '../dist')
 
-fs.mkdirSync(PASTA_UPLOADS, { recursive: true })
+// Na Vercel não há disco gravável: os ficheiros vão para o Vercel Blob (ver abaixo).
+const NA_VERCEL = Boolean(process.env.VERCEL)
+if (!NA_VERCEL) fs.mkdirSync(PASTA_UPLOADS, { recursive: true })
 
 const app = express()
 app.disable('x-powered-by')
 app.use(express.json({ limit: '2mb' }))
+
+// Base de dados: em local prepara tudo ao arrancar; na Vercel prepara só se as tabelas ainda não existirem
+let pronta = null
+function garantirBD() {
+  if (!pronta) {
+    pronta = (async () => {
+      if (NA_VERCEL) {
+        const { rows } = await pool.query("SELECT to_regclass('public.midia') AS t")
+        if (rows[0].t) return
+      }
+      await prepararBD()
+    })().catch((erro) => {
+      pronta = null
+      console.warn('AVISO: não foi possível preparar a base de dados:', erro.message)
+    })
+  }
+  return pronta
+}
+
+app.use('/api', (_req, _res, next) => garantirBD().then(() => next(), next))
 // Os nomes dos ficheiros enviados são únicos e nunca mudam: o navegador pode guardá-los (carrega mais depressa)
 app.use('/uploads', express.static(PASTA_UPLOADS, { maxAge: '30d', immutable: true }))
 
@@ -161,56 +185,88 @@ app.delete('/api/participantes/:id', admin, rota(async (req, res) => {
 }))
 
 // ---------- Galeria (fotos e vídeos) ----------
-const upload = multer({
-  storage: multer.diskStorage({
-    destination: PASTA_UPLOADS,
-    filename: (_req, f, cb) => {
-      const ext = (path.extname(f.originalname).toLowerCase().replace(/[^.a-z0-9]/g, '') || '').slice(0, 8)
-      cb(null, Date.now().toString(36) + '-' + crypto.randomBytes(5).toString('hex') + ext)
-    },
-  }),
-  limits: { fileSize: LIMITE_MB * 1024 * 1024 },
-  fileFilter: (_req, f, cb) => cb(null, /^(image|video)\//.test(f.mimetype)),
-})
-
 app.get('/api/midia', rota(async (_req, res) => {
   const { rows } = await pool.query('SELECT id, tipo, nome, url, capa FROM midia ORDER BY id')
   res.json(rows)
 }))
 
-app.post('/api/midia', admin, upload.single('ficheiro'), rota(async (req, res) => {
-  if (!req.file) return falha(res, 'Escolha um ficheiro de imagem ou de vídeo.')
-  const tipo = req.file.mimetype.startsWith('image/') ? 'foto' : 'video'
-  const original = Buffer.from(req.file.originalname, 'latin1').toString('utf8')
-  const nome = original.replace(/\.[^.]+$/, '').slice(0, 200) || 'Sem nome'
+// Envio directo do navegador para o Vercel Blob (permite vídeos grandes, sem passar pelo limite de 4,5 MB da função).
+// 1) o navegador pede aqui um token (só com a chave de administração); 2) envia o ficheiro ao Blob; 3) regista-o em POST /api/midia.
+app.post('/api/midia/upload', rota(async (req, res) => {
+  try {
+    const resposta = await handleUpload({
+      request: req,
+      body: req.body,
+      onBeforeGenerateToken: async (_pathname, clientPayload) => {
+        const dada = Buffer.from(String(clientPayload || ''))
+        const certa = Buffer.from(ADMIN_KEY)
+        if (!ADMIN_KEY || dada.length !== certa.length || !crypto.timingSafeEqual(dada, certa)) {
+          throw new Error('Chave de administração inválida.')
+        }
+        return {
+          allowedContentTypes: ['image/*', 'video/*'],
+          maximumSizeInBytes: LIMITE_MB * 1024 * 1024,
+          addRandomSuffix: true,
+        }
+      },
+      onUploadCompleted: async () => {},
+    })
+    res.json(resposta)
+  } catch (erro) {
+    falha(res, erro.message || 'Envio recusado.', 400)
+  }
+}))
+
+const URL_BLOB = /^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i
+
+app.post('/api/midia', admin, rota(async (req, res) => {
+  const url = texto(req.body.url, 600)
+  const mime = texto(req.body.mime, 100)
+  if (!URL_BLOB.test(url) || !/^(image|video)\//.test(mime)) return falha(res, 'Ficheiro inválido.')
+  const tipo = mime.startsWith('image/') ? 'foto' : 'video'
+  const nome = texto(req.body.nome, 200).replace(/\.[^.]+$/, '') || 'Sem nome'
   const { rows } = await pool.query(
     'INSERT INTO midia (tipo, nome, url, ficheiro, mime) VALUES ($1,$2,$3,$4,$5) RETURNING id, tipo, nome, url, capa',
-    [tipo, nome, '/uploads/' + req.file.filename, req.file.filename, req.file.mimetype],
+    [tipo, nome, url, url, mime],
   )
   res.status(201).json(rows[0])
 }))
 
 app.delete('/api/midia/:id', admin, rota(async (req, res) => {
+  if (!idValido(req.params.id)) return falha(res, 'Ficheiro não encontrado.', 404)
   const { rows } = await pool.query('DELETE FROM midia WHERE id = $1 RETURNING ficheiro', [req.params.id])
-  if (rows[0]?.ficheiro) fs.rm(path.join(PASTA_UPLOADS, path.basename(rows[0].ficheiro)), { force: true }, () => {})
+  await apagarFicheiro(rows[0]?.ficheiro)
   res.json({ ok: true })
 }))
 
 // ---------- Envio de imagens (notícias e patrocinadores) ----------
 const TIPOS_IMAGEM = /^image\/(jpeg|png|webp|gif)$/ // sem SVG, por segurança
 const uploadImagem = multer({
-  storage: multer.diskStorage({
-    destination: PASTA_UPLOADS,
-    filename: (_req, f, cb) => {
-      const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[f.mimetype] || ''
-      cb(null, Date.now().toString(36) + '-' + crypto.randomBytes(5).toString('hex') + ext)
-    },
-  }),
-  limits: { fileSize: 12 * 1024 * 1024, files: 1 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024, files: 1 }, // o site já reduz as imagens antes de enviar
   fileFilter: (_req, f, cb) => cb(null, TIPOS_IMAGEM.test(f.mimetype)),
 })
-const apagarFicheiro = (nome) => {
-  if (nome) fs.rm(path.join(PASTA_UPLOADS, path.basename(nome)), { force: true }, () => {})
+// Guarda a imagem recebida no Vercel Blob e põe o endereço em req.file.url / req.file.filename
+const paraBlob = rota(async (req, _res, next) => {
+  if (req.file) {
+    const ext = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' }[req.file.mimetype] || ''
+    const blob = await put('imagens/' + Date.now().toString(36) + ext, req.file.buffer, {
+      access: 'public', contentType: req.file.mimetype, addRandomSuffix: true,
+    })
+    req.file.url = blob.url
+    req.file.filename = blob.url
+  }
+  next()
+})
+// Apaga um ficheiro antigo: endereço do Blob (novo) ou nome na pasta uploads (antigo, só em local)
+const apagarFicheiro = async (ref) => {
+  if (!ref) return
+  try {
+    if (/^https?:\/\//i.test(ref)) await del(ref)
+    else if (!NA_VERCEL) fs.rm(path.join(PASTA_UPLOADS, path.basename(ref)), { force: true }, () => {})
+  } catch (erro) {
+    console.warn('Não foi possível apagar o ficheiro:', erro.message)
+  }
 }
 const dataValida = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d))
 const idValido = (v) => /^\d{1,15}$/.test(String(v))
@@ -240,27 +296,27 @@ function lerNoticia(req) {
   }
 }
 
-app.post('/api/noticias', admin, uploadImagem.single('imagem'), rota(async (req, res) => {
+app.post('/api/noticias', admin, uploadImagem.single('imagem'), paraBlob, rota(async (req, res) => {
   const d = lerNoticia(req)
-  const limpar = () => apagarFicheiro(req.file?.filename)
-  if (!d.titulo) { limpar(); return falha(res, 'Escreva o título da notícia.') }
-  if (d.data && !dataValida(d.data)) { limpar(); return falha(res, 'Data inválida.') }
+  const limpar = () => apagarFicheiro(req.file?.url)
+  if (!d.titulo) { await limpar(); return falha(res, 'Escreva o título da notícia.') }
+  if (d.data && !dataValida(d.data)) { await limpar(); return falha(res, 'Data inválida.') }
   const { rows } = await pool.query(
     `INSERT INTO noticias (titulo, resumo, corpo, imagem, ficheiro, data)
      VALUES ($1,$2,$3,$4,$5, COALESCE($6::date, CURRENT_DATE)) RETURNING ${CAMPOS_NOTICIA}`,
-    [d.titulo, d.resumo, d.corpo, req.file ? '/uploads/' + req.file.filename : '', req.file?.filename || null, d.data || null],
+    [d.titulo, d.resumo, d.corpo, req.file ? req.file.url : '', req.file?.filename || null, d.data || null],
   )
   res.status(201).json(rows[0])
 }))
 
-app.put('/api/noticias/:id', admin, uploadImagem.single('imagem'), rota(async (req, res) => {
-  const limpar = () => apagarFicheiro(req.file?.filename)
-  if (!idValido(req.params.id)) { limpar(); return falha(res, 'Notícia não encontrada.', 404) }
+app.put('/api/noticias/:id', admin, uploadImagem.single('imagem'), paraBlob, rota(async (req, res) => {
+  const limpar = () => apagarFicheiro(req.file?.url)
+  if (!idValido(req.params.id)) { await limpar(); return falha(res, 'Notícia não encontrada.', 404) }
   const d = lerNoticia(req)
-  if (!d.titulo) { limpar(); return falha(res, 'Escreva o título da notícia.') }
-  if (d.data && !dataValida(d.data)) { limpar(); return falha(res, 'Data inválida.') }
+  if (!d.titulo) { await limpar(); return falha(res, 'Escreva o título da notícia.') }
+  if (d.data && !dataValida(d.data)) { await limpar(); return falha(res, 'Data inválida.') }
   const antiga = await pool.query('SELECT ficheiro FROM noticias WHERE id = $1', [req.params.id])
-  if (!antiga.rows[0]) { limpar(); return falha(res, 'Notícia não encontrada.', 404) }
+  if (!antiga.rows[0]) { await limpar(); return falha(res, 'Notícia não encontrada.', 404) }
 
   const tirarImagem = req.body.removerImagem === '1'
   const mudaImagem = Boolean(req.file) || tirarImagem
@@ -269,16 +325,16 @@ app.put('/api/noticias/:id', admin, uploadImagem.single('imagem'), rota(async (r
        imagem = CASE WHEN $5 THEN $6 ELSE imagem END, ficheiro = CASE WHEN $5 THEN $7 ELSE ficheiro END
      WHERE id = $8 RETURNING ${CAMPOS_NOTICIA}`,
     [d.titulo, d.resumo, d.corpo, d.data || null, mudaImagem,
-      req.file ? '/uploads/' + req.file.filename : '', req.file?.filename || null, req.params.id],
+      req.file ? req.file.url : '', req.file?.filename || null, req.params.id],
   )
-  if (mudaImagem) apagarFicheiro(antiga.rows[0].ficheiro)
+  if (mudaImagem) await apagarFicheiro(antiga.rows[0].ficheiro)
   res.json(rows[0])
 }))
 
 app.delete('/api/noticias/:id', admin, rota(async (req, res) => {
   if (!idValido(req.params.id)) return falha(res, 'Notícia não encontrada.', 404)
   const { rows } = await pool.query('DELETE FROM noticias WHERE id = $1 RETURNING ficheiro', [req.params.id])
-  apagarFicheiro(rows[0]?.ficheiro)
+  await apagarFicheiro(rows[0]?.ficheiro)
   res.json({ ok: true })
 }))
 
@@ -296,42 +352,42 @@ function lerPatrocinador(req) {
   return { nome: texto(req.body.nome, 200), url }
 }
 
-app.post('/api/patrocinadores', admin, uploadImagem.single('logo'), rota(async (req, res) => {
+app.post('/api/patrocinadores', admin, uploadImagem.single('logo'), paraBlob, rota(async (req, res) => {
   const d = lerPatrocinador(req)
-  const limpar = () => apagarFicheiro(req.file?.filename)
-  if (!d.nome) { limpar(); return falha(res, 'Escreva o nome do patrocinador.') }
-  if (d.url && !urlValida(d.url)) { limpar(); return falha(res, 'O link do patrocinador é inválido.') }
+  const limpar = () => apagarFicheiro(req.file?.url)
+  if (!d.nome) { await limpar(); return falha(res, 'Escreva o nome do patrocinador.') }
+  if (d.url && !urlValida(d.url)) { await limpar(); return falha(res, 'O link do patrocinador é inválido.') }
   if (!req.file) return falha(res, 'Escolha o logótipo (imagem PNG, JPG ou WebP).')
   const { rows } = await pool.query(
     `INSERT INTO patrocinadores (nome, url, logo, ficheiro, ordem)
      VALUES ($1,$2,$3,$4, COALESCE((SELECT MAX(ordem) + 1 FROM patrocinadores), 0)) RETURNING ${CAMPOS_PATR}`,
-    [d.nome, d.url, '/uploads/' + req.file.filename, req.file.filename],
+    [d.nome, d.url, req.file.url, req.file.filename],
   )
   res.status(201).json(rows[0])
 }))
 
-app.put('/api/patrocinadores/:id', admin, uploadImagem.single('logo'), rota(async (req, res) => {
-  const limpar = () => apagarFicheiro(req.file?.filename)
-  if (!idValido(req.params.id)) { limpar(); return falha(res, 'Patrocinador não encontrado.', 404) }
+app.put('/api/patrocinadores/:id', admin, uploadImagem.single('logo'), paraBlob, rota(async (req, res) => {
+  const limpar = () => apagarFicheiro(req.file?.url)
+  if (!idValido(req.params.id)) { await limpar(); return falha(res, 'Patrocinador não encontrado.', 404) }
   const d = lerPatrocinador(req)
-  if (!d.nome) { limpar(); return falha(res, 'Escreva o nome do patrocinador.') }
-  if (d.url && !urlValida(d.url)) { limpar(); return falha(res, 'O link do patrocinador é inválido.') }
+  if (!d.nome) { await limpar(); return falha(res, 'Escreva o nome do patrocinador.') }
+  if (d.url && !urlValida(d.url)) { await limpar(); return falha(res, 'O link do patrocinador é inválido.') }
   const antiga = await pool.query('SELECT ficheiro FROM patrocinadores WHERE id = $1', [req.params.id])
-  if (!antiga.rows[0]) { limpar(); return falha(res, 'Patrocinador não encontrado.', 404) }
+  if (!antiga.rows[0]) { await limpar(); return falha(res, 'Patrocinador não encontrado.', 404) }
   const { rows } = await pool.query(
     `UPDATE patrocinadores SET nome = $1, url = $2,
        logo = CASE WHEN $3 THEN $4 ELSE logo END, ficheiro = CASE WHEN $3 THEN $5 ELSE ficheiro END
      WHERE id = $6 RETURNING ${CAMPOS_PATR}`,
-    [d.nome, d.url, Boolean(req.file), req.file ? '/uploads/' + req.file.filename : '', req.file?.filename || null, req.params.id],
+    [d.nome, d.url, Boolean(req.file), req.file ? req.file.url : '', req.file?.filename || null, req.params.id],
   )
-  if (req.file) apagarFicheiro(antiga.rows[0].ficheiro)
+  if (req.file) await apagarFicheiro(antiga.rows[0].ficheiro)
   res.json(rows[0])
 }))
 
 app.delete('/api/patrocinadores/:id', admin, rota(async (req, res) => {
   if (!idValido(req.params.id)) return falha(res, 'Patrocinador não encontrado.', 404)
   const { rows } = await pool.query('DELETE FROM patrocinadores WHERE id = $1 RETURNING ficheiro', [req.params.id])
-  apagarFicheiro(rows[0]?.ficheiro)
+  await apagarFicheiro(rows[0]?.ficheiro)
   res.json({ ok: true })
 }))
 
@@ -513,15 +569,12 @@ app.use((erro, _req, res, _next) => {
   falha(res, 'Erro interno do servidor.', 500)
 })
 
-// Arranque: prepara a base de dados (cria tabelas novas e dados iniciais, se faltarem) e depois abre o servidor
-try {
-  await prepararBD()
-} catch (erro) {
-  console.warn('AVISO: não foi possível preparar a base de dados:', erro.message)
-  console.warn('O site abre, mas só funciona completo quando o PostgreSQL estiver ligado (ver DATABASE_URL no .env).')
-}
+export default app
 
-app.listen(PORTA, () => {
-  console.log(`CertForum a correr em http://localhost:${PORTA}`)
-  if (!ADMIN_KEY) console.warn('AVISO: ADMIN_KEY não definida - a administração fica desactivada.')
-})
+if (!NA_VERCEL) {
+  await garantirBD()
+  app.listen(PORTA, () => {
+    console.log(`CertForum a correr em http://localhost:${PORTA}`)
+    if (!ADMIN_KEY) console.warn('AVISO: ADMIN_KEY não definida - a administração fica desactivada.')
+  })
+}

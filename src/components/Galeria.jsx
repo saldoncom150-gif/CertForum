@@ -5,7 +5,8 @@
 import { useState, useEffect, useRef } from 'react'
 import Secao from './Secao'
 import { config } from '../data/dados'
-import { api } from '../utils/api'
+import { upload } from '@vercel/blob/client'
+import { api, lerChave } from '../utils/api'
 import { useAdmin } from '../utils/admin'
 
 function Galeria() {
@@ -67,10 +68,18 @@ function Galeria() {
     setAviso('')
     setAEnviar(true)
     for (const f of ficheiros) {
-      const dados = new FormData()
-      dados.append('ficheiro', f)
       try {
-        const novo = await api('/midia', { metodo: 'POST', corpo: dados, admin: true })
+        // Envio directo para o Vercel Blob (aguenta vídeos grandes) e depois registo na base de dados
+        const blob = await upload('midia/' + f.name, f, {
+          access: 'public',
+          handleUploadUrl: '/api/midia/upload',
+          clientPayload: lerChave(),
+          multipart: f.size > 20 * 1024 * 1024,
+        })
+        const novo = await api('/midia', {
+          metodo: 'POST', admin: true,
+          corpo: { url: blob.url, nome: f.name, mime: f.type },
+        })
         setItens((l) => [...l, novo])
       } catch (erro) {
         setAviso(`"${f.name}": ${erro.message}`)
